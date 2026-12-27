@@ -50,6 +50,8 @@ dotnet run --project src --no-launch-profile -- --help
 The mosaic is written beside the base image as `<base-image>.mosaic.png`. The exit code is 0 on
 success and 1 on failure.
 
+**Supported files:** reads PNG, JPEG, BMP, GIF and WebP; writes PNG, JPEG and WebP.
+
 ### How many photos do I need?
 
 One per cell, so `n²`:
@@ -103,7 +105,7 @@ needs new tiles; changing any other option does not.
 dotnet test
 ```
 
-The suite has 116 tests. Among other things, they check that a default run reproduces source pixels
+The suite has 127 tests. Among other things, they check that a default run reproduces source pixels
 exactly, that repeat distance is honoured across the whole grid, and that the cache never changes the
 output.
 
@@ -114,10 +116,11 @@ the bugs that led to each rule. Read it before changing the matching, resizing o
 | --- | --- |
 | `src/Imaging/MosaicBuilder.cs` | Grid sizing, matching, rendering, scoring |
 | `src/Imaging/TileLibrary.cs`, `TileCache.cs` | Parallel loading and the on-disk cache |
+| `src/Imaging/PixelImage.cs`, `Resampler.cs` | Reading and writing images, resizing in linear light |
 | `src/Imaging/ColorMath.cs`, `ColorSignature.cs` | sRGB ↔ linear ↔ CIELAB, fingerprints |
 | `src/CommandLine.cs`, `MosaicOptions.cs` | Options |
 | `tests/gridart.Tests/` | xUnit tests |
 
 ## License
 
-[MIT](LICENSE). Image handling uses [ImageSharp](https://github.com/SixLabors/ImageSharp), which has its own license.
+[MIT](LICENSE). Images are read and written with [SkiaSharp](https://github.com/mono/SkiaSharp), also under the MIT license.

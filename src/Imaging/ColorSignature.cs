@@ -1,5 +1,4 @@
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
+using System.Drawing;
 
 namespace gridart.Imaging;
 
@@ -56,7 +55,7 @@ public sealed class ColorSignature
     }
 
     /// <summary>Computes the signature of <paramref name="region"/> inside <paramref name="image"/>.</summary>
-    public static ColorSignature Compute(Image<Rgba32> image, Rectangle region, int grid)
+    public static ColorSignature Compute(PixelImage image, Rectangle region, int grid)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(grid, 1);
 
@@ -68,25 +67,22 @@ public sealed class ColorSignature
 
         // Patch boundaries are derived from scaled integer division so the patches tile the region
         // exactly even when width/height are not multiples of the grid size.
-        image.ProcessPixelRows(accessor =>
+        for (var y = region.Top; y < region.Bottom; y++)
         {
-            for (var y = region.Top; y < region.Bottom; y++)
-            {
-                var row = accessor.GetRowSpan(y);
-                var patchY = (y - region.Top) * grid / region.Height;
-                var rowOffset = patchY * grid;
+            var row = image.GetRow(y);
+            var patchY = (y - region.Top) * grid / region.Height;
+            var rowOffset = patchY * grid;
 
-                for (var x = region.Left; x < region.Right; x++)
-                {
-                    var patch = rowOffset + (x - region.Left) * grid / region.Width;
-                    var pixel = row[x];
-                    sumR[patch] += ColorMath.SrgbToLinear(pixel.R);
-                    sumG[patch] += ColorMath.SrgbToLinear(pixel.G);
-                    sumB[patch] += ColorMath.SrgbToLinear(pixel.B);
-                    counts[patch]++;
-                }
+            for (var x = region.Left; x < region.Right; x++)
+            {
+                var patch = rowOffset + (x - region.Left) * grid / region.Width;
+                var pixel = row[x];
+                sumR[patch] += ColorMath.SrgbToLinear(pixel.R);
+                sumG[patch] += ColorMath.SrgbToLinear(pixel.G);
+                sumB[patch] += ColorMath.SrgbToLinear(pixel.B);
+                counts[patch]++;
             }
-        });
+        }
 
         var lab = new float[patchCount * 3];
         double totalR = 0, totalG = 0, totalB = 0;
@@ -127,6 +123,6 @@ public sealed class ColorSignature
     }
 
     /// <summary>Computes the signature of a whole image.</summary>
-    public static ColorSignature Compute(Image<Rgba32> image, int grid) =>
+    public static ColorSignature Compute(PixelImage image, int grid) =>
         Compute(image, image.Bounds, grid);
 }

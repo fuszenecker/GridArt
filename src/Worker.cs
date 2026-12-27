@@ -1,7 +1,6 @@
 using gridart.Imaging;
 using gridart.Progress;
 using Microsoft.Extensions.Options;
-using SixLabors.ImageSharp;
 
 namespace gridart;
 
@@ -27,6 +26,10 @@ public sealed class Worker(
             Validate(mosaicOptions);
 
             var outputPath = mosaicOptions.ResolveOutputPath();
+
+            // Checked now, because the output is only encoded after the whole mosaic has been built.
+            PixelImage.EnsureWritable(outputPath);
+
             if (File.Exists(outputPath) && !mosaicOptions.Overwrite)
             {
                 throw new InvalidOperationException(

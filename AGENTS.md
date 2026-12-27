@@ -28,6 +28,8 @@ cells of the mosaic and the base image, reported at the end of every run.
 | `src/Progress/IProgressReporter.cs` | Phase-progress abstraction plus the no-op used by `--quiet` and tests |
 | `src/Progress/LoggingProgressReporter.cs` | The only implementation: reports phases through `ILogger` |
 | `src/Imaging/MosaicBuilder.cs` | Grid sizing, cell matching, rendering, colour adjust, quality scoring |
+| `src/Imaging/PixelImage.cs` | RGBA bitmap; the only file that talks to SkiaSharp (decode, encode, buffer) |
+| `src/Imaging/Resampler.cs` | Lanczos3 resize and centre-crop in linear light |
 | `src/Imaging/TileLibrary.cs` | Parallel tile loading, resize + centre-crop, fingerprinting |
 | `src/Imaging/TileCache.cs` | Append-as-you-go on-disk cache of decoded, cell-sized tile pixels |
 | `src/Imaging/StageSchedule.cs` | When the next intermediate stage image is due, and its backoff |
@@ -98,7 +100,7 @@ up front, naming a grid that would fit.
 
 ```bash
 dotnet build                      # from the repo root; uses GridArt.slnx
-dotnet test                       # xUnit suite, ~3s
+dotnet test                       # xUnit v3 on Microsoft.Testing.Platform (see global.json)
 dotnet run --project src -- --help
 ```
 
@@ -118,7 +120,7 @@ leaves exactly one solution: `columns : rows == 1 : 1`. The aspect ratio lives i
 the cell counts; it cannot live in both.
 
 It used to live in the counts: a proportional grid of square cells. That output *was* correctly
-proportioned, which is why it survived review — but `ResizeMode.Crop` then centre-cropped every source
+proportioned, which is why it survived review — but the crop then cut every source
 photo to a square, throwing away the sides of every landscape shot and the top and bottom of every
 portrait one. The mosaic was right in outline and wrong in every tile. Do not "simplify" back to
 square cells; if you change `ResolveGrid`, `Tiles_are_shaped_like_the_base_image_not_square` is what
@@ -130,7 +132,7 @@ should stop you.
   pinned rather than hidden; at the default 48 it halves. A square base yields square cells, correctly.
 - **A square grid means the output ratio is exactly the cell ratio.** Anything that reports or asserts
   output proportions can read them off one cell.
-- **The cache key is the cell's width *and* height** (`FormatVersion` 3) — see "The tile cache".
+- **The cache key is the cell's width *and* height** (since `FormatVersion` 3) — see "The tile cache".
 
 ## No image is reused unless there aren't enough
 
@@ -180,17 +182,21 @@ the default.
 A tile must reach the output with the colours of the photo it came from. Three separate defects each
 broke that, and all three are fixed — none of them may come back.
 
-- **Every `Resize` sets `Compand = true`.** Without it the resampler averages *gamma-encoded* bytes,
-  which is mathematically the wrong average and makes every downscaled tile darker than its source.
-  Measured over 3,000 real photos resized 32×32: source mean linear luma **0.3118**; with
-  `Compand = true` **0.3119** (delta **+0.0001**, worst tile −0.0025); with `Compand = false`
-  **0.2150** (delta **−0.0968**, worst tile **−0.2805**). As sRGB grey that is 152 → 128 — a visible,
-  uniform darkening of the whole mosaic. Both resizes need it: the tiles in `TileLibrary` *and* the
-  base rescale in `MosaicBuilder.AnalyseBaseAsync`.
-- **`Render` copies pixel rows verbatim; it does not use `DrawImage`.** `DrawImage` blends the tile
+- **Every resize goes through `Resampler`, which works in linear light.** Averaging *gamma-encoded*
+  bytes is mathematically the wrong average and makes every downscaled tile darker than its source.
+  Measured over 3,000 real photos resized 32×32 (with the ImageSharp version of this code): source mean
+  linear luma **0.3118**; in linear light **0.3119** (delta **+0.0001**, worst tile −0.0025); on encoded
+  bytes **0.2150** (delta **−0.0968**, worst tile **−0.2805**). As sRGB grey that is 152 → 128 — a
+  visible, uniform darkening of the whole mosaic. Both resizes need it: the tiles in `TileLibrary` *and*
+  the base rescale in `MosaicBuilder.AnalyseBaseAsync`. **Do not replace it with Skia's own scaling**
+  (`SKBitmap.Resize`, `ScalePixels`, `DrawImage`, or a reduced-size JPEG decode): all of them average
+  encoded bytes. `Downscaling_averages_light_not_gamma_encoded_bytes` pins it.
+- **`PixelImage` is always unpremultiplied and has no colour space.** Premultiplying loses the colour of
+  transparent pixels, and a colour space makes Skia convert.
+- **`Render` copies pixel rows verbatim; it does not draw through a canvas.** Drawing blends the tile
   against the blank canvas, which rewrites the colour channels of a fully transparent source pixel to
-  zero — measured: `Rgba32(200,40,40,0)` in, `Rgba32(0,0,0,0)` out. A `Span.CopyTo` per row is both
-  faithful and faster. Cell rows write disjoint pixel rows, which is what makes it parallel-safe.
+  zero: `Rgba32(200,40,40,0)` in, `Rgba32(0,0,0,0)` out. A `Span.CopyTo` per row is both faithful and
+  faster. Cell rows write disjoint pixel rows, which is what makes it parallel-safe.
 - **`ApplyColorAdjust` preserves the tile's own alpha.** It used to write `byte.MaxValue`, turning a
   transparent PNG tile into a solid block. Only the colour channels are blended, and only in linear
   light.
@@ -303,14 +309,14 @@ interrupted at minute nine — Ctrl-C, a crash, a full disk — leaves *nothing*
 time. Verified: a `kill -9` 0.35s into a 3,000-tile run left a 2.9 MB cache (of 12.4 MB full) that the
 next run reused for exactly 717 tiles, producing a mosaic byte-identical to one built from a full cache.
 
-### The file format (v3)
+### The file format (v4)
 
 Little-endian, written with `BinaryWriter`. A 16-byte header, then one record per tile, then nothing —
 **no count, no index, no footer**, which is what makes a new entry a single append:
 
 ```
 header  uint32  Magic         0x47524441  "GRDA"
-        int32   FormatVersion 3
+        int32   FormatVersion 4
         int32   cellWidth     so a file written for another cell shape is rejected outright
         int32   cellHeight
 
@@ -378,7 +384,8 @@ Rules when touching this code:
   pixel format, or the file layout. It is part of the filename, so old entries are ignored rather
   than silently reused. Forgetting this is the one way to get a *wrong* mosaic from the cache rather
   than a slow one. (v1 → v2 was the move to appendable records; v2 → v3 the move from a square
-  `tileSize` to a cell width and height.)
+  `tileSize` to a cell width and height; v3 → v4 the move from ImageSharp to SkiaSharp and our own
+  resampler, with an unchanged layout.)
 - **Signatures are never cached**, only pixels. Fingerprinting a cell-sized bitmap is trivially cheap,
   and recomputing it keeps `SignatureGrid` out of the key.
 - **The cache must never fail a run.** Every read/write error is swallowed and logged at debug, then
@@ -407,7 +414,7 @@ What runs in parallel, and why each is safe:
 
 | Phase | How | Why it is safe |
 | --- | --- | --- |
-| Base analysis ‖ tile loading | `Task.WhenAll` in `BuildAsync` | Cell signatures depend only on the base image; cached/resized tiles only on the cell size. Nothing is shared. `Image.IdentifyAsync` reads the base *header* first so the cell shape is known without decoding, which is what keeps the overlap. |
+| Base analysis ‖ tile loading | `Task.WhenAll` in `BuildAsync` | Cell signatures depend only on the base image; cached/resized tiles only on the cell size. Nothing is shared. `PixelImage.ReadSize` reads the base *header* first so the cell shape is known without decoding, which is what keeps the overlap. |
 | `Analysing base image` | `Parallel.For` over cell rows | Read-only on the base image; each row writes only its own signature slots. |
 | `Loading tiles` | `Parallel.ForEachAsync` | Decoding is CPU-bound and per-file; the shared list is under a `Lock`, the cache is a `ConcurrentDictionary` with a file lock for appends. |
 | `Matching tiles` (distances) | `Parallel.For` over a block of cells | A cell's distance to every tile is independent of what other cells chose. |
@@ -425,9 +432,8 @@ Rules:
   capped at `DistanceBlockCells` = 4096 cells). The full cells × tiles matrix is not an option: 100k
   cells × 30k tiles is 12 GB. The block keeps the buffer bounded and cache-resident while still
   feeding every core.
-- **`DangerousGetPixelRowMemory` lives on `ImageFrame<T>`, not `Image<T>`** — go via
-  `.Frames.RootFrame` (or `using SixLabors.ImageSharp.Advanced;`). Concurrent read-only access and
-  concurrent writes to *distinct* rows of one image were both verified to work.
+- **`PixelImage.GetRow` is a view of native memory.** Concurrent reads, and concurrent writes to
+  *distinct* rows of one image, are safe. The span is only valid while the image is alive.
 - **Anything the parallel phases mutate is per-index or interlocked.** Don't add a shared accumulator
   to one of these loops without one.
 - Measured on 3,000 tiles into a 120×90 grid (10,800 cells, 3840×2880 output) on 16 cores:
@@ -502,8 +508,8 @@ folder`, `Loading tiles` (with `Stage N from … tile(s)` interleaved), `Finalis
   by centre-cropping every photo to a square.
 - **Skip bad tile files, don't fail the run.** Tile folders are real photo libraries with stray
   files; log a warning and continue. Failing only makes sense when *no* image could be decoded.
-- **Dispose images.** `Tile`, `TileLibrary` and `MosaicResult` are all `IDisposable`; ImageSharp
-  buffers are large. On a throw after allocating an image, dispose it before rethrowing.
+- **Dispose images.** `Tile`, `TileLibrary` and `MosaicResult` are all `IDisposable`, and
+  their buffers are native memory that the garbage collector does not see. On a throw after allocating an image, dispose it before rethrowing.
 - **Adding an option means two edits:** the property on `MosaicOptions`, and an alias entry in
   `CommandLine.BuildSwitchMappings`. Without the alias it still works as `--Mosaic:Name=value`, and
   the `Every_option_has_a_long_alias` test fails to remind you. Aliases are the only hand-maintained
@@ -536,9 +542,14 @@ folder`, `Loading tiles` (with `Stage N from … tile(s)` interleaved), `Finalis
 
 ## Dependencies
 
-- **SixLabors.ImageSharp is pinned to 3.1.x on purpose.** 4.0 added a build-time paid-license gate
-  that fails the build without a Six Labors licence key. Do not bump the major version unless a
-  licence has actually been acquired.
+- **SkiaSharp replaced SixLabors.ImageSharp.** Every free-to-build ImageSharp 3.1.x release has known
+  high-severity vulnerabilities, and the fixed ones (3.2, 4.x) fail a Release build without a Six Labors
+  licence key. Do not bring it back unless a licence has actually been acquired.
+- **Keep `SkiaSharp` and `SkiaSharp.NativeAssets.Linux.NoDependencies` on the same version.** The second
+  one carries the native library for Linux; Windows and macOS come with the main package.
+- **Formats are what Skia supports:** it reads PNG, JPEG, BMP, GIF and WebP, and writes PNG, JPEG and
+  WebP. TIFF, TGA, PBM and QOI were lost in the move. The lists live in `PixelImage`, and the `Worker`
+  checks the output extension before the run starts.
 - `Microsoft.Extensions.Options.DataAnnotations` provides `ValidateDataAnnotations()` for the
   `[Range]`/`[Required]` attributes on `MosaicOptions`.
 

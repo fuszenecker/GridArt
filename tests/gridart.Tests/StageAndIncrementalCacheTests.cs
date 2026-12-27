@@ -1,9 +1,7 @@
+using System.Drawing;
 using gridart;
 using gridart.Imaging;
 using Microsoft.Extensions.Logging.Abstractions;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
 
 namespace gridart.Tests;
 
@@ -33,7 +31,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         var writer = TileCache.Open(cacheDir, tiles, new Size(8, 8), NullLogger.Instance);
         foreach (var file in Directory.GetFiles(tiles).Order())
         {
-            using var image = new Image<Rgba32>(8, 8, new Rgba32(10, 20, 30));
+            using var image = new PixelImage(8, 8, new Rgba32(10, 20, 30));
             writer.Set(new FileInfo(file), image);
         }
 
@@ -55,7 +53,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         var writer = TileCache.Open(cacheDir, tiles, new Size(8, 8), NullLogger.Instance);
         foreach (var file in Directory.GetFiles(tiles).Order())
         {
-            using var image = new Image<Rgba32>(8, 8, new Rgba32(90, 90, 90));
+            using var image = new PixelImage(8, 8, new Rgba32(90, 90, 90));
             writer.Set(new FileInfo(file), image);
         }
         writer.Dispose();
@@ -79,7 +77,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         var files = Directory.GetFiles(tiles).Order().ToArray();
 
         var first = TileCache.Open(cacheDir, tiles, new Size(8, 8), NullLogger.Instance);
-        using (var image = new Image<Rgba32>(8, 8, new Rgba32(1, 2, 3)))
+        using (var image = new PixelImage(8, 8, new Rgba32(1, 2, 3)))
         {
             first.Set(new FileInfo(files[0]), image);
         }
@@ -94,7 +92,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         var second = TileCache.Open(cacheDir, tiles, new Size(8, 8), NullLogger.Instance);
         Assert.Equal(1, second.LoadedCount);
 
-        using (var image = new Image<Rgba32>(8, 8, new Rgba32(4, 5, 6)))
+        using (var image = new PixelImage(8, 8, new Rgba32(4, 5, 6)))
         {
             second.Set(new FileInfo(files[1]), image);
         }
@@ -137,7 +135,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         var writer = TileCache.Open(cacheDir, tiles, new Size(8, 8), NullLogger.Instance);
         foreach (var file in Directory.GetFiles(tiles).Order())
         {
-            using var image = new Image<Rgba32>(8, 8, new Rgba32(50, 60, 70));
+            using var image = new PixelImage(8, 8, new Rgba32(50, 60, 70));
             writer.Set(new FileInfo(file), image);
         }
 
@@ -164,7 +162,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         var writer = TileCache.Open(cacheDir, tiles, new Size(8, 8), NullLogger.Instance);
         foreach (var file in files)
         {
-            using var image = new Image<Rgba32>(8, 8, new Rgba32(70, 70, 70));
+            using var image = new PixelImage(8, 8, new Rgba32(70, 70, 70));
             writer.Set(new FileInfo(file), image);
         }
 
@@ -202,9 +200,9 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         var interrupted = TileCache.Open(cacheDir, tiles, new Size(8, 8), NullLogger.Instance);
         foreach (var file in files.Take(5))
         {
-            using var image = await Image.LoadAsync<Rgba32>(file);
-            image.Mutate(ctx => ctx.Resize(8, 8));
-            interrupted.Set(new FileInfo(file), image);
+            using var image = await PixelImage.LoadAsync(file);
+            using var resized = Resampler.CropToFill(image, new Size(8, 8));
+            interrupted.Set(new FileInfo(file), resized);
         }
         interrupted.Dispose(); // No Save: the process "died" here.
 
@@ -231,7 +229,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         Assert.NotEmpty(stages);
 
         // A stage is a preview of the real thing, so it must be viewable at the final dimensions.
-        using var stage = await Image.LoadAsync<Rgba32>(stages[0]);
+        using var stage = await PixelImage.LoadAsync(stages[0]);
         Assert.Equal(result.Image.Width, stage.Width);
         Assert.Equal(result.Image.Height, stage.Height);
     }
@@ -459,7 +457,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
         using var result = await BuildAsync(basePath, tiles, cacheDir, output, stageInterval, noCache);
 
         using var stream = new MemoryStream();
-        await result.Image.SaveAsPngAsync(stream);
+        result.Image.Encode(stream, ".png");
         return stream.ToArray();
     }
 
@@ -493,7 +491,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
     private string CreateQuadrantBaseImage(string name, int width, int height)
     {
         var path = Path.Combine(root, name);
-        using var image = new Image<Rgba32>(width, height);
+        using var image = new PixelImage(width, height);
 
         for (var y = 0; y < height; y++)
         {
@@ -526,7 +524,7 @@ public sealed class StageAndIncrementalCacheTests : IDisposable
                 (byte)(60 + i * 7 % 190),
                 byte.MaxValue);
 
-            using var tile = new Image<Rgba32>(32, 32, color);
+            using var tile = new PixelImage(32, 32, color);
             tile.Save(Path.Combine(folder, $"tile{i:D3}.png"));
         }
 

@@ -1,8 +1,7 @@
 using System.Collections.Concurrent;
+using System.Drawing;
 using System.Security.Cryptography;
 using System.Text;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
 
 namespace gridart.Imaging;
 
@@ -62,9 +61,10 @@ public sealed class TileCache : IDisposable
     /// v2 dropped the entry count from the header and added <see cref="RecordMarker"/>, so entries can
     /// be appended one at a time while tiles load. v3 stores a cell width <i>and</i> height rather than
     /// one square size: cells now take the base image's aspect ratio, so cached square pixels from v2
-    /// are the wrong shape and must not be reused.
+    /// are the wrong shape and must not be reused. v4 marks the move from ImageSharp to SkiaSharp and
+    /// <see cref="Resampler"/>: the layout is unchanged, but decoded pixels can differ by a rounding step.
     /// </remarks>
-    private const int FormatVersion = 3;
+    private const int FormatVersion = 4;
 
     // Concurrent because tiles are loaded in parallel: TryGet reads while other threads Set. A plain
     // Dictionary read concurrently with a write is undefined behaviour, not merely a lost update.
@@ -192,7 +192,7 @@ public sealed class TileCache : IDisposable
     /// off disk, which is most of what the cache exists to avoid. Use <c>--clear-cache</c> if a tile
     /// folder was rewritten in place.
     /// </remarks>
-    public Image<Rgba32>? TryGet(FileInfo file)
+    public PixelImage? TryGet(FileInfo file)
     {
         if (!entries.TryGetValue(file.FullName, out var entry))
         {
@@ -207,7 +207,7 @@ public sealed class TileCache : IDisposable
 
         try
         {
-            return Image.LoadPixelData<Rgba32>(entry.Pixels, cellSize.Width, cellSize.Height);
+            return PixelImage.FromPixels(entry.Pixels, cellSize.Width, cellSize.Height);
         }
         catch (Exception ex)
         {
@@ -220,10 +220,10 @@ public sealed class TileCache : IDisposable
     /// Records the resized pixels for a file that had to be decoded, and appends them to the cache
     /// file immediately so the work survives an interrupted run.
     /// </summary>
-    public void Set(FileInfo file, Image<Rgba32> resized)
+    public void Set(FileInfo file, PixelImage resized)
     {
         var pixels = new byte[cellSize.Width * cellSize.Height * 4];
-        resized.CopyPixelDataTo(pixels);
+        resized.CopyPixelsTo(pixels);
 
         var entry = new Entry(file.Length, file.LastWriteTimeUtc.Ticks, pixels);
 

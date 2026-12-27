@@ -1,10 +1,8 @@
+using System.Drawing;
 using gridart;
 using gridart.Imaging;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
 
 namespace gridart.Tests;
 
@@ -149,9 +147,9 @@ public sealed class MosaicBuilderTests : IDisposable
 
         // Downscaling the mosaic to a thumbnail is literally "zooming out": the tiles disappear and
         // only the reproduced base image should remain.
-        using var thumb = result.Image.Clone(ctx => ctx.Resize(48, 36, KnownResamplers.Box));
-        using var baseImage = await Image.LoadAsync<Rgba32>(basePath);
-        using var baseThumb = baseImage.Clone(ctx => ctx.Resize(48, 36, KnownResamplers.Box));
+        using var thumb = Resampler.Stretch(result.Image, new Size(48, 36));
+        using var baseImage = await PixelImage.LoadAsync(basePath);
+        using var baseThumb = Resampler.Stretch(baseImage, new Size(48, 36));
 
         var meanDeltaE = MeanPixelDeltaE(thumb, baseThumb);
 
@@ -197,17 +195,10 @@ public sealed class MosaicBuilderTests : IDisposable
         var expected = new HashSet<string>();
         foreach (var file in Directory.GetFiles(tiles))
         {
-            using var source = await Image.LoadAsync<Rgba32>(file);
-            source.Mutate(ctx => ctx.Resize(new ResizeOptions
-            {
-                Size = new Size(16, 16),
-                Mode = ResizeMode.Crop,
-                Position = AnchorPositionMode.Center,
-                Sampler = KnownResamplers.Lanczos3,
-                Compand = true,
-            }));
+            using var source = await PixelImage.LoadAsync(file);
+            using var resized = Resampler.CropToFill(source, new Size(16, 16));
 
-            expected.Add(CellFingerprint(source, source.Bounds));
+            expected.Add(CellFingerprint(resized, resized.Bounds));
         }
 
         var altered = 0;
@@ -242,13 +233,8 @@ public sealed class MosaicBuilderTests : IDisposable
             ColorAdjustStrength = 1d,
         });
 
-        using var baseImage = await Image.LoadAsync<Rgba32>(basePath);
-        using var resized = baseImage.Clone(ctx => ctx.Resize(new ResizeOptions
-        {
-            Size = result.Image.Size,
-            Mode = ResizeMode.Stretch,
-            Sampler = KnownResamplers.Lanczos3,
-        }));
+        using var baseImage = await PixelImage.LoadAsync(basePath);
+        using var resized = Resampler.Stretch(baseImage, result.Image.Size);
 
         // Strength 1 keeps none of the tile, so only sRGB round-trip rounding should differ.
         Assert.True(MeanPixelDeltaE(result.Image, resized) < 1.5d);
@@ -457,21 +443,17 @@ public sealed class MosaicBuilderTests : IDisposable
     }
 
     /// <summary>Exact pixel content of one cell, so two cells are "the same tile" only if identical.</summary>
-    private static string CellFingerprint(Image<Rgba32> image, Rectangle cell)
+    private static string CellFingerprint(PixelImage image, Rectangle cell)
     {
         var builder = new System.Text.StringBuilder(cell.Width * cell.Height * 4);
 
-        image.ProcessPixelRows(accessor =>
+        for (var y = cell.Top; y < cell.Bottom; y++)
         {
-            for (var y = cell.Top; y < cell.Bottom; y++)
+            foreach (var (red, green, blue, alpha) in image.GetRow(y)[cell.Left..cell.Right])
             {
-                var row = accessor.GetRowSpan(y);
-                for (var x = cell.Left; x < cell.Right; x++)
-                {
-                    builder.Append(row[x].PackedValue).Append(',');
-                }
+                builder.Append((red << 24) | (green << 16) | (blue << 8) | alpha).Append(',');
             }
-        });
+        }
 
         return builder.ToString();
     }
@@ -821,7 +803,7 @@ public sealed class MosaicBuilderTests : IDisposable
             Directory.CreateDirectory(folder);
             for (var i = 0; i < count; i++)
             {
-                using var tile = new Image<Rgba32>(32, 32, Palette[(i + sub.Length) % Palette.Length]);
+                using var tile = new PixelImage(32, 32, Palette[(i + sub.Length) % Palette.Length]);
                 tile.Save(Path.Combine(folder, $"t{i}.png"));
             }
         }
@@ -983,7 +965,7 @@ public sealed class MosaicBuilderTests : IDisposable
 
         // Rewrite one tile with different content, size and timestamp.
         var victim = Directory.GetFiles(tiles, "*.png").Order().First();
-        using (var replacement = new Image<Rgba32>(96, 96, new Rgba32(7, 250, 190)))
+        using (var replacement = new PixelImage(96, 96, new Rgba32(7, 250, 190)))
         {
             replacement.Save(victim);
         }
@@ -1111,7 +1093,7 @@ public sealed class MosaicBuilderTests : IDisposable
         });
 
         using var stream = new MemoryStream();
-        await result.Image.SaveAsPngAsync(stream);
+        result.Image.Encode(stream, ".png");
         return stream.ToArray();
     }
 
@@ -1138,7 +1120,7 @@ public sealed class MosaicBuilderTests : IDisposable
         Assert.Equal(0, exitCode);
         Assert.True(File.Exists(output), "The -o alias should have produced this file.");
 
-        using var image = await Image.LoadAsync<Rgba32>(output);
+        using var image = await PixelImage.LoadAsync(output);
         Assert.Equal(96, image.Width);  // -n 12 x -s 8
         Assert.Equal(96, image.Height);
     }
@@ -1224,9 +1206,9 @@ public sealed class MosaicBuilderTests : IDisposable
     [Fact]
     public void Signature_distance_is_zero_for_identical_regions_and_grows_with_difference()
     {
-        using var red = new Image<Rgba32>(20, 20, new Rgba32(200, 40, 40));
-        using var alsoRed = new Image<Rgba32>(20, 20, new Rgba32(200, 40, 40));
-        using var blue = new Image<Rgba32>(20, 20, new Rgba32(40, 40, 200));
+        using var red = new PixelImage(20, 20, new Rgba32(200, 40, 40));
+        using var alsoRed = new PixelImage(20, 20, new Rgba32(200, 40, 40));
+        using var blue = new PixelImage(20, 20, new Rgba32(40, 40, 200));
 
         var a = ColorSignature.Compute(red, 2);
         var b = ColorSignature.Compute(alsoRed, 2);
@@ -1241,7 +1223,7 @@ public sealed class MosaicBuilderTests : IDisposable
     {
         // Half black, half white. A naive sRGB average gives ~128 (L* ~54); the correct linear-light
         // average is 50 % luminance, which is L* ~76 / sRGB ~188.
-        using var image = new Image<Rgba32>(2, 1);
+        using var image = new PixelImage(2, 1);
         image[0, 0] = new Rgba32(0, 0, 0);
         image[1, 0] = new Rgba32(255, 255, 255);
 
@@ -1311,7 +1293,7 @@ public sealed class MosaicBuilderTests : IDisposable
     private string CreateQuadrantBaseImage(string name, int width, int height)
     {
         var path = Path.Combine(root, name);
-        using var image = new Image<Rgba32>(width, height);
+        using var image = new PixelImage(width, height);
 
         var halfW = width / 2;
         var halfH = height / 2;
@@ -1337,7 +1319,7 @@ public sealed class MosaicBuilderTests : IDisposable
     private string CreateSolidImage(string name, int width, int height, Rgba32 color)
     {
         var path = Path.Combine(root, name);
-        using var image = new Image<Rgba32>(width, height, color);
+        using var image = new PixelImage(width, height, color);
         image.Save(path);
         return path;
     }
@@ -1346,7 +1328,7 @@ public sealed class MosaicBuilderTests : IDisposable
     private string CreateGradientImage(string name, int width, int height)
     {
         var path = Path.Combine(root, name);
-        using var image = new Image<Rgba32>(width, height);
+        using var image = new PixelImage(width, height);
 
         for (var y = 0; y < height; y++)
         {
@@ -1392,7 +1374,7 @@ public sealed class MosaicBuilderTests : IDisposable
                 (byte)(baseColor.B * scale),
                 byte.MaxValue);
 
-            using var tile = new Image<Rgba32>(64, 64, color);
+            using var tile = new PixelImage(64, 64, color);
             tile.Save(Path.Combine(folder, $"tile{i:D3}.png"));
         }
 
@@ -1420,7 +1402,7 @@ public sealed class MosaicBuilderTests : IDisposable
                 (byte)(baseColor.B * scale),
                 byte.MaxValue);
 
-            using var tile = new Image<Rgba32>(64, 64, color);
+            using var tile = new PixelImage(64, 64, color);
             for (var y = 0; y < 64; y++)
             {
                 for (var x = 0; x < 64; x++)
@@ -1442,7 +1424,7 @@ public sealed class MosaicBuilderTests : IDisposable
         return folder;
     }
 
-    private static double MeanPixelDeltaE(Image<Rgba32> a, Image<Rgba32> b)
+    private static double MeanPixelDeltaE(PixelImage a, PixelImage b)
     {
         Assert.Equal(a.Size, b.Size);
 
@@ -1466,7 +1448,7 @@ public sealed class MosaicBuilderTests : IDisposable
         return total / (a.Width * (double)a.Height);
     }
 
-    private static float LuminanceRange(Image<Rgba32> image, Rectangle region)
+    private static float LuminanceRange(PixelImage image, Rectangle region)
     {
         var min = float.MaxValue;
         var max = float.MinValue;

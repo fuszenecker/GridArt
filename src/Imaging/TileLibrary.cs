@@ -1,14 +1,12 @@
+using System.Drawing;
 using gridart.Progress;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
 
 namespace gridart.Imaging;
 
 /// <summary>One source image, already scaled to the mosaic's cell size and fingerprinted.</summary>
 public sealed class Tile : IDisposable
 {
-    public Tile(string path, Image<Rgba32> pixels, ColorSignature signature)
+    public Tile(string path, PixelImage pixels, ColorSignature signature)
     {
         Path = path;
         Pixels = pixels;
@@ -19,7 +17,7 @@ public sealed class Tile : IDisposable
     public string Path { get; }
 
     /// <summary>The tile rendered at cell resolution, centre-cropped to the cell aspect ratio.</summary>
-    public Image<Rgba32> Pixels { get; }
+    public PixelImage Pixels { get; }
 
     public ColorSignature Signature { get; }
 
@@ -50,11 +48,6 @@ public interface ITileStageWriter
 /// </summary>
 public sealed class TileLibrary : IDisposable
 {
-    private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tga", ".tiff", ".tif", ".webp", ".pbm", ".qoi",
-    };
-
     private readonly List<Tile> tiles;
 
     private TileLibrary(List<Tile> tiles) => this.tiles = tiles;
@@ -86,7 +79,7 @@ public sealed class TileLibrary : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (SupportedExtensions.Contains(Path.GetExtension(path)))
+                if (PixelImage.SupportedInputExtensions.Contains(Path.GetExtension(path)))
                 {
                     found.Add(path);
                     scan.Advance();
@@ -100,7 +93,7 @@ public sealed class TileLibrary : IDisposable
         {
             throw new InvalidOperationException(
                 $"No supported images found in '{folder}'. Supported extensions: " +
-                string.Join(", ", SupportedExtensions.Order(StringComparer.OrdinalIgnoreCase)));
+                string.Join(", ", PixelImage.SupportedInputExtensions.Order(StringComparer.OrdinalIgnoreCase)));
         }
 
         logger.LogDebug("Loading {Count} candidate tile images from {Folder}.", candidates.Length, folder);
@@ -132,25 +125,15 @@ public sealed class TileLibrary : IDisposable
 
                     if (image is null)
                     {
-                        image = await Image.LoadAsync<Rgba32>(path, token);
+                        using var photo = await PixelImage.LoadAsync(path, token);
 
-                        // Crop mode preserves the source aspect ratio instead of squashing
-                        // portraits into square cells.
-                        image.Mutate(ctx => ctx.Resize(new ResizeOptions
-                        {
-                            Size = cellSize,
-                            Mode = ResizeMode.Crop,
-                            Position = AnchorPositionMode.Center,
-                            Sampler = KnownResamplers.Lanczos3,
-
-                            // Compand converts to linear light before resampling and back after.
-                            // Without it the resampler averages gamma-encoded bytes, which makes
-                            // every downscaled tile darker than the photo it came from — measured at
-                            // -0.10 mean linear luma over 300 tiles (sRGB grey 153 -> 128), and up to
-                            // -0.26 on high-contrast ones. That is the brightness shift, and it is
-                            // not optional: a tile must keep the colours of its source image.
-                            Compand = true,
-                        }));
+                        // Cropping preserves the source aspect ratio instead of squashing portraits
+                        // into landscape cells. The resampler works in linear light: averaging
+                        // gamma-encoded bytes makes every downscaled tile darker than the photo it came
+                        // from — measured at -0.10 mean linear luma over 300 tiles (sRGB grey
+                        // 153 -> 128), and up to -0.26 on high-contrast ones. That is not optional: a
+                        // tile must keep the colours of its source image.
+                        image = Resampler.CropToFill(photo, cellSize);
                     }
                     else
                     {

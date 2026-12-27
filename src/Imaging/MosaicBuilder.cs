@@ -1,9 +1,6 @@
 using System.Diagnostics;
+using System.Drawing;
 using gridart.Progress;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Advanced;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
 
 namespace gridart.Imaging;
 
@@ -24,7 +21,7 @@ public readonly record struct MosaicQuality(
 /// <summary>Result of a mosaic run.</summary>
 /// <param name="Image">The rendered mosaic. The caller owns and must dispose it.</param>
 public sealed record MosaicResult(
-    Image<Rgba32> Image,
+    PixelImage Image,
     int Columns,
     int Rows,
     MosaicQuality Quality) : IDisposable
@@ -74,8 +71,7 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
         Size baseSize;
         using (progress.Begin("Reading base image size"))
         {
-            var info = await Image.IdentifyAsync(options.BaseImage, cancellationToken);
-            baseSize = info.Size;
+            baseSize = PixelImage.ReadSize(options.BaseImage);
         }
 
         var (columns, rows) = ResolveGrid(baseSize, options.TilesAcross);
@@ -168,7 +164,7 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            Image<Rgba32> mosaic;
+            PixelImage mosaic;
             using (var phase = progress.Begin("Rendering mosaic", cellCount, "tiles"))
             {
                 mosaic = Render(assignment, tiles, columns, rows, cellSize, phase, cancellationToken);
@@ -226,8 +222,8 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
     /// output size for colour matching, and the per-cell signatures matching needs.
     /// </summary>
     private sealed record BaseAnalysis(
-        Image<Rgba32> BaseImage,
-        Image<Rgba32> BaseAtOutputScale,
+        PixelImage BaseImage,
+        PixelImage BaseAtOutputScale,
         int Columns,
         int Rows,
         ColorSignature[] CellSignatures) : IDisposable
@@ -247,10 +243,10 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
         IProgressReporter progress,
         CancellationToken cancellationToken)
     {
-        Image<Rgba32> baseImage;
+        PixelImage baseImage;
         using (progress.Begin("Reading base image"))
         {
-            baseImage = await Image.LoadAsync<Rgba32>(options.BaseImage, cancellationToken);
+            baseImage = await PixelImage.LoadAsync(options.BaseImage, cancellationToken);
         }
 
         try
@@ -260,19 +256,10 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
             // The base image is resampled to the exact output size once; the per-pixel colour-adjust
             // step then has a matching target pixel for every mosaic pixel, so tinting can follow
             // gradients inside a cell instead of pushing the whole cell toward one flat colour.
-            Image<Rgba32> baseAtOutputScale;
+            PixelImage baseAtOutputScale;
             using (progress.Begin("Rescaling base image"))
             {
-                baseAtOutputScale = baseImage.Clone(ctx => ctx.Resize(new ResizeOptions
-                {
-                    Size = outputSize,
-                    Mode = ResizeMode.Stretch,
-                    Sampler = KnownResamplers.Lanczos3,
-
-                    // Resample in linear light; see the note on the tile resize in TileLibrary for what
-                    // averaging gamma-encoded bytes does to brightness.
-                    Compand = true,
-                }));
+                baseAtOutputScale = Resampler.Stretch(baseImage, outputSize, cancellationToken);
             }
 
             try
@@ -340,7 +327,7 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
     }
 
     private static ColorSignature[] ComputeCellSignatures(
-        Image<Rgba32> baseImage,
+        PixelImage baseImage,
         int columns,
         int rows,
         int signatureGrid,
@@ -388,7 +375,7 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
     /// Options for the parallel loops here. All of them are CPU-bound pixel work, so each is allowed
     /// the whole machine.
     /// </summary>
-    private static System.Threading.Tasks.ParallelOptions CpuBound(CancellationToken cancellationToken) => new()
+    private static ParallelOptions CpuBound(CancellationToken cancellationToken) => new()
     {
         CancellationToken = cancellationToken,
         MaxDegreeOfParallelism = Environment.ProcessorCount,
@@ -701,7 +688,7 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
     /// rewrites the colour channels of a fully transparent source pixel to zero. A tile must reach the
     /// output with the colours it was decoded with, so nothing here touches a pixel's value.
     /// </remarks>
-    private static Image<Rgba32> Render(
+    private static PixelImage Render(
         int[] assignment,
         IReadOnlyList<Tile> tiles,
         int columns,
@@ -710,20 +697,19 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
         IProgressPhase? phase = null,
         CancellationToken cancellationToken = default)
     {
-        var mosaic = new Image<Rgba32>(columns * cellSize.Width, rows * cellSize.Height);
+        var mosaic = new PixelImage(columns * cellSize.Width, rows * cellSize.Height);
         try
         {
             Parallel.For(0, rows, CpuBound(cancellationToken), row =>
             {
                 for (var line = 0; line < cellSize.Height; line++)
                 {
-                    var target = mosaic.Frames.RootFrame
-                        .DangerousGetPixelRowMemory(row * cellSize.Height + line).Span;
+                    var target = mosaic.GetRow(row * cellSize.Height + line);
 
                     for (var col = 0; col < columns; col++)
                     {
                         var tile = tiles[assignment[row * columns + col]];
-                        tile.Pixels.Frames.RootFrame.DangerousGetPixelRowMemory(line).Span
+                        tile.Pixels.GetRow(line)
                             .CopyTo(target.Slice(col * cellSize.Width, cellSize.Width));
                     }
                 }
@@ -746,8 +732,8 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
     /// strength 1 the result is exactly the base image, at 0 the tiles are untouched.
     /// </summary>
     private static void ApplyColorAdjust(
-        Image<Rgba32> mosaic,
-        Image<Rgba32> baseAtOutputScale,
+        PixelImage mosaic,
+        PixelImage baseAtOutputScale,
         float strength,
         IProgressPhase? phase = null,
         CancellationToken cancellationToken = default)
@@ -758,8 +744,8 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
 
         Parallel.For(0, mosaic.Height, CpuBound(cancellationToken), y =>
         {
-            var mosaicRow = mosaic.Frames.RootFrame.DangerousGetPixelRowMemory(y).Span;
-            var targetRow = baseAtOutputScale.Frames.RootFrame.DangerousGetPixelRowMemory(y).Span;
+            var mosaicRow = mosaic.GetRow(y);
+            var targetRow = baseAtOutputScale.GetRow(y);
 
             for (var x = 0; x < mosaicRow.Length; x++)
             {
@@ -787,8 +773,8 @@ public sealed class MosaicBuilder(ILogger<MosaicBuilder> logger)
     /// exactly what a photomosaic is supposed to preserve.
     /// </summary>
     private static async Task<MosaicQuality> MeasureAsync(
-        Image<Rgba32> mosaic,
-        Image<Rgba32> baseImage,
+        PixelImage mosaic,
+        PixelImage baseImage,
         int columns,
         int rows,
         int signatureGrid,
