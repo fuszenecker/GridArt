@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace gridart.Imaging;
 
@@ -14,6 +15,9 @@ namespace gridart.Imaging;
 public static class Resampler
 {
     private const int LanczosRadius = 3;
+
+    /// <summary>Source rows added per pass; the signature of <see cref="AddWeighted"/> depends on it.</summary>
+    private const int RowsPerPass = 4;
 
     /// <summary>
     /// Scales <paramref name="source"/> to cover <paramref name="size"/> and trims the overhang equally
@@ -41,7 +45,7 @@ public static class Resampler
             source,
             new RectangleD(0, 0, source.Width, source.Height),
             size,
-            // More bands than cores keeps the intermediate buffers small on a very large output.
+            // More bands than cores, so that no core sits idle while the last band finishes.
             bands: Math.Min(size.Height, Environment.ProcessorCount * 4),
             cancellationToken);
 
@@ -97,58 +101,124 @@ public static class Resampler
     }
 
     /// <summary>
-    /// Produces target rows <paramref name="fromRow"/>..<paramref name="toRow"/>: first every source row
-    /// they need is resampled horizontally, then those are combined vertically. A row's value does not
+    /// Produces target rows <paramref name="fromRow"/>..<paramref name="toRow"/>. A row's value does not
     /// depend on which band it is in, so the output is the same on any number of cores.
     /// </summary>
+    /// <remarks>
+    /// The vertical pass comes first because it is the one that vectorises well: whole source rows are
+    /// added to the target rows they contribute to, at full SIMD width, and the horizontal pass is left
+    /// with only the few target rows. Source rows are streamed, so each is converted once and only the
+    /// target rows still in progress are in memory.
+    /// </remarks>
     private static void ResampleBand(
         PixelImage source, PixelImage target, Kernel[] columns, Kernel[] rows, int fromRow, int toRow)
     {
-        var width = target.Width;
-        var firstSource = rows[fromRow].Start;
-        var lastSource = rows[toRow - 1].Start + rows[toRow - 1].Weights.Length;
-
-        var intermediate = new Vector4[lastSource - firstSource][];
-        var linear = new Vector4[source.Width];
-
-        for (var i = 0; i < intermediate.Length; i++)
+        var batch = new Vector4[RowsPerPass][];
+        for (var i = 0; i < batch.Length; i++)
         {
-            ToLinearPremultiplied(source.GetRow(firstSource + i), linear);
-
-            var line = intermediate[i] = new Vector4[width];
-            for (var x = 0; x < width; x++)
-            {
-                var kernel = columns[x];
-                var samples = linear.AsSpan(kernel.Start, kernel.Weights.Length);
-                var sum = Vector4.Zero;
-
-                for (var k = 0; k < samples.Length; k++)
-                {
-                    sum += samples[k] * kernel.Weights[k];
-                }
-
-                line[x] = sum;
-            }
+            batch[i] = new Vector4[source.Width];
         }
 
-        var accumulated = new Vector4[width];
-        for (var y = fromRow; y < toRow; y++)
+        var scaled = new Vector4[target.Width];
+        var inProgress = new Vector4[]?[toRow - fromRow];
+        var spare = new Stack<Vector4[]>();
+        var oldest = fromRow;
+
+        var end = rows[toRow - 1].End;
+        for (var first = rows[fromRow].Start; first < end; first += RowsPerPass)
         {
-            var kernel = rows[y];
-            Array.Clear(accumulated);
-
-            for (var k = 0; k < kernel.Weights.Length; k++)
+            var next = Math.Min(end, first + RowsPerPass);
+            for (var sourceRow = first; sourceRow < next; sourceRow++)
             {
-                var weight = kernel.Weights[k];
-                var line = intermediate[kernel.Start - firstSource + k];
-
-                for (var x = 0; x < accumulated.Length; x++)
-                {
-                    accumulated[x] += line[x] * weight;
-                }
+                ToLinearPremultiplied(source.GetRow(sourceRow), batch[sourceRow - first]);
             }
 
-            FromLinearPremultiplied(accumulated, target.GetRow(y));
+            // Kernels start and end in row order, so the target rows using this batch are consecutive,
+            // and the oldest is always the first to be complete.
+            for (var y = oldest; y < toRow && rows[y].Start < next; y++)
+            {
+                var kernel = rows[y];
+                var sum = inProgress[y - fromRow];
+                if (sum is null)
+                {
+                    if (spare.TryPop(out sum))
+                    {
+                        Array.Clear(sum);
+                    }
+                    else
+                    {
+                        sum = new Vector4[source.Width];
+                    }
+
+                    inProgress[y - fromRow] = sum;
+                }
+
+                AddWeighted(
+                    sum, batch,
+                    kernel.WeightAt(first), kernel.WeightAt(first + 1),
+                    kernel.WeightAt(first + 2), kernel.WeightAt(first + 3));
+
+                if (kernel.End <= next)
+                {
+                    ResampleRow(sum, scaled, columns);
+                    FromLinearPremultiplied(scaled, target.GetRow(y));
+
+                    inProgress[y - fromRow] = null;
+                    spare.Push(sum);
+                    oldest = y + 1;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds four weighted rows to <paramref name="sum"/> in one pass, which costs a quarter of the
+    /// memory traffic of adding them one by one. Rows outside the kernel have weight zero.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately without fused multiply-add: this way the result does not depend on the vector width
+    /// or instruction set of the machine.
+    /// </remarks>
+    private static void AddWeighted(
+        Vector4[] sum, Vector4[][] batch, float weight0, float weight1, float weight2, float weight3)
+    {
+        var target = MemoryMarshal.Cast<Vector4, float>(sum.AsSpan());
+        var row0 = MemoryMarshal.Cast<Vector4, float>(batch[0].AsSpan())[..target.Length];
+        var row1 = MemoryMarshal.Cast<Vector4, float>(batch[1].AsSpan())[..target.Length];
+        var row2 = MemoryMarshal.Cast<Vector4, float>(batch[2].AsSpan())[..target.Length];
+        var row3 = MemoryMarshal.Cast<Vector4, float>(batch[3].AsSpan())[..target.Length];
+
+        var wide = MemoryMarshal.Cast<float, Vector<float>>(target);
+        var wide0 = MemoryMarshal.Cast<float, Vector<float>>(row0)[..wide.Length];
+        var wide1 = MemoryMarshal.Cast<float, Vector<float>>(row1)[..wide.Length];
+        var wide2 = MemoryMarshal.Cast<float, Vector<float>>(row2)[..wide.Length];
+        var wide3 = MemoryMarshal.Cast<float, Vector<float>>(row3)[..wide.Length];
+
+        for (var i = 0; i < wide.Length; i++)
+        {
+            wide[i] += wide0[i] * weight0 + wide1[i] * weight1 + (wide2[i] * weight2 + wide3[i] * weight3);
+        }
+
+        for (var i = wide.Length * Vector<float>.Count; i < target.Length; i++)
+        {
+            target[i] += row0[i] * weight0 + row1[i] * weight1 + (row2[i] * weight2 + row3[i] * weight3);
+        }
+    }
+
+    private static void ResampleRow(Vector4[] row, Vector4[] scaled, Kernel[] columns)
+    {
+        for (var x = 0; x < scaled.Length; x++)
+        {
+            var weights = columns[x].Weights;
+            var samples = row.AsSpan(columns[x].Start, weights.Length);
+            var sum = Vector4.Zero;
+
+            for (var k = 0; k < samples.Length; k++)
+            {
+                sum += samples[k] * weights[k];
+            }
+
+            scaled[x] = sum;
         }
     }
 
@@ -158,14 +228,23 @@ public static class Resampler
     /// </summary>
     private static void ToLinearPremultiplied(ReadOnlySpan<Rgba32> row, Span<Vector4> linear)
     {
+        var toLinear = ColorMath.SrgbToLinearTable;
+        linear = linear[..row.Length];
+
         for (var x = 0; x < row.Length; x++)
         {
             var p = row[x];
-            linear[x] = new Vector4(
-                ColorMath.SrgbToLinear(p.R),
-                ColorMath.SrgbToLinear(p.G),
-                ColorMath.SrgbToLinear(p.B),
-                1f) * (p.A / 255f);
+            ref var value = ref linear[x];
+            value.X = toLinear[p.R];
+            value.Y = toLinear[p.G];
+            value.Z = toLinear[p.B];
+            value.W = 1f;
+
+            // Photos are opaque, so the common case skips the multiplication.
+            if (p.A != byte.MaxValue)
+            {
+                value *= p.A / 255f;
+            }
         }
     }
 
@@ -189,6 +268,16 @@ public static class Resampler
     /// <summary>The source samples that make up one target pixel along one axis.</summary>
     private readonly record struct Kernel(int Start, float[] Weights)
     {
+        /// <summary>One past the last source sample.</summary>
+        public int End => Start + Weights.Length;
+
+        /// <summary>The weight of a source sample; zero outside the kernel.</summary>
+        public float WeightAt(int sample)
+        {
+            var index = sample - Start;
+            return (uint)index < (uint)Weights.Length ? Weights[index] : 0f;
+        }
+
         public static Kernel[] Build(int sourceLength, double offset, double length, int targetLength)
         {
             var step = length / targetLength;

@@ -105,7 +105,7 @@ needs new tiles; changing any other option does not.
 dotnet test
 ```
 
-The suite has 127 tests. Among other things, they check that a default run reproduces source pixels
+The suite has 133 tests. Among other things, they check that a default run reproduces source pixels
 exactly, that repeat distance is honoured across the whole grid, and that the cache never changes the
 output.
 

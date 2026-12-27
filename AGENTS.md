@@ -191,6 +191,9 @@ broke that, and all three are fixed — none of them may come back.
   the base rescale in `MosaicBuilder.AnalyseBaseAsync`. **Do not replace it with Skia's own scaling**
   (`SKBitmap.Resize`, `ScalePixels`, `DrawImage`, or a reduced-size JPEG decode): all of them average
   encoded bytes. `Downscaling_averages_light_not_gamma_encoded_bytes` pins it.
+- **The resampler runs the vertical pass first, four source rows at a time.** That order is what makes it
+  fast: whole rows are added at full SIMD width, and the horizontal pass only sees the few target rows.
+  It avoids fused multiply-add on purpose, so the output does not depend on the CPU.
 - **`PixelImage` is always unpremultiplied and has no colour space.** Premultiplying loses the colour of
   transparent pixels, and a colour space makes Skia convert.
 - **`Render` copies pixel rows verbatim; it does not draw through a canvas.** Drawing blends the tile
@@ -309,14 +312,14 @@ interrupted at minute nine — Ctrl-C, a crash, a full disk — leaves *nothing*
 time. Verified: a `kill -9` 0.35s into a 3,000-tile run left a 2.9 MB cache (of 12.4 MB full) that the
 next run reused for exactly 717 tiles, producing a mosaic byte-identical to one built from a full cache.
 
-### The file format (v4)
+### The file format (v5)
 
 Little-endian, written with `BinaryWriter`. A 16-byte header, then one record per tile, then nothing —
 **no count, no index, no footer**, which is what makes a new entry a single append:
 
 ```
 header  uint32  Magic         0x47524441  "GRDA"
-        int32   FormatVersion 4
+        int32   FormatVersion 5
         int32   cellWidth     so a file written for another cell shape is rejected outright
         int32   cellHeight
 
@@ -385,7 +388,7 @@ Rules when touching this code:
   than silently reused. Forgetting this is the one way to get a *wrong* mosaic from the cache rather
   than a slow one. (v1 → v2 was the move to appendable records; v2 → v3 the move from a square
   `tileSize` to a cell width and height; v3 → v4 the move from ImageSharp to SkiaSharp and our own
-  resampler, with an unchanged layout.)
+  resampler, and v4 → v5 its faster pass order, both with an unchanged layout.)
 - **Signatures are never cached**, only pixels. Fingerprinting a cell-sized bitmap is trivially cheap,
   and recomputing it keeps `SignatureGrid` out of the key.
 - **The cache must never fail a run.** Every read/write error is swallowed and logged at debug, then

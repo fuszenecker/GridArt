@@ -63,8 +63,9 @@ public sealed class TileCache : IDisposable
     /// one square size: cells now take the base image's aspect ratio, so cached square pixels from v2
     /// are the wrong shape and must not be reused. v4 marks the move from ImageSharp to SkiaSharp and
     /// <see cref="Resampler"/>: the layout is unchanged, but decoded pixels can differ by a rounding step.
+    /// v5 is the same kind of change: the resampler now runs its vertical pass first.
     /// </remarks>
-    private const int FormatVersion = 4;
+    private const int FormatVersion = 5;
 
     // Concurrent because tiles are loaded in parallel: TryGet reads while other threads Set. A plain
     // Dictionary read concurrently with a write is undefined behaviour, not merely a lost update.

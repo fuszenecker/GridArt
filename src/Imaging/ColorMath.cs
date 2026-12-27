@@ -19,6 +19,12 @@ public static class ColorMath
     /// <summary>Expands a gamma-encoded sRGB byte to linear light in the 0..1 range.</summary>
     public static float SrgbToLinear(byte value) => SrgbToLinearLut[value];
 
+    /// <summary>
+    /// The table behind <see cref="SrgbToLinear"/>, for loops over millions of pixels that are measurably
+    /// faster with the lookup in a local.
+    /// </summary>
+    internal static ReadOnlySpan<float> SrgbToLinearTable => SrgbToLinearLut;
+
     /// <summary>Compresses a linear-light value in the 0..1 range back to a gamma-encoded sRGB byte.</summary>
     public static byte LinearToSrgb(float linear)
     {
